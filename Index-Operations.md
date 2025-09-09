@@ -56,87 +56,29 @@ while (currentLevel > lastLevel):
     currentLevel--
     sort(layers[currentLevel], st)
 ```
-## Core:
-### InsertInto:
-* Inserts a batch of vectors into a cluster
-* Parameters:
-  + Vectors[in]: vectors -> a list of vector data & vector Id pairs
-  + Vector ID[in]: containerId
-  + Version[optional in]: expectedContainerVersion
-* Returns:
-  + Status
-* Requires:
-  + foreach vectorPair in vectors vectorPair.id.level == containerId.level - 1
-```
-clusterEntry, blocked = ReadBufferEntry(containerId, Shared, blocking=true) -> locks the page in shared mode
-if blocked or (expectedContainerVersion != null && expectedContainerVersion != clusterEntry.version):
-    // The page has been modified by a major update
-    Unlock(clusterEntry)
-    return Failed
-oldSize = FAA(clusterEntry.size, vectors.size) -> reserve some space
-if (oldSize+vectors.size > clusterMaxSize):
-    // cluster is full and we need to either compact or split
-    succ = CAS clusterEntry.state: ??? -> UIP -> update in progress
-    if (succ):
-        UpgradeAccessToExclusive(clusterEntry)
-        if ((clusterEntry.size - clusterEntry.numDeleted) * someFactor(?) <= clusterMaxSize):
-            compact&insert(clusterEntry, vectors, statusList)
-        else:
-            split&insert(clusterEntry, vectors, statusList)
-        clusterEntry.state = ???
-        Unlock&Signal(clusterEntry)
-        return Success
-    else:
-        WaitForMajorUpdate(clusterEntry)
-        Unlock(clusterEntry)
-        return Failed
 
-copy(vectors.data, clusterEntry.cluster.vectorAddr(oldSize))
-foreach v in vectors:
-    clusterEntry.cluster.id[oldSize] = v.id
-    clusterEntry.cluster.MSN[oldSize] = v.MSN -> Migration Sequence Number -> should be 0 for newly created vectors
-    clusterEntry.cluster.state[oldSize].AtomicStore(Valid)
-    Buffer.UpdateVectorLocation(v.id, oldSize, clusterEntry.version, clusterEntry.id)
-    oldSize++
-Unlock(clusterEntry)
-return Succ
-```
-
-### DeleteFrom:
-* Deletes a vector from a cluster
+### ChangeVectorState:
+* Updates a vectors state
 * Parameters:
   + Vector ID[in]: id
-  + Vector ID[in]: containerId
+  + Location[in]: loc -> vector location in container
+  + clusterEntry[in]: container -> locked in shared mode
   + Expected Vector State[in]: expState -> [Valid, Moving]
+  + target Vector State[in]: targetState -> [Invalid, Valid, Moving]
 * Returns:
   + Status
 * Requires:
-  + if id.level is vertex/cluster then the cluster should be locked in exclusive mode or expState should be Moving and the cluster should be locked in
-    shared mode
+  + targetState  != expState 
+  + if id.level is vertex/cluster and targetState is Invalid then the cluster should be locked in exclusive mode or expState should be Moving and the
+    cluster should be locked in shared mode
 ```
-clusterEntry = ReadBufferEntry(containerId, Shared, blocking=true) -> locks the page in shared mode
-loc = Buffer.GetLocation(id)
-if loc.containerId != containerId:
-    assert(id.level == vector)
-    // the vector is deleted or migrated
-    Unlock(clusterEntry)
-    return Failed
+assert(loc.containerId == clusterEntry.id)
+assert(clusterEntry[loc.offset].id == id)
 
-if (expState == Moving)
-    assert(clusterEntry[loc.offset].id == id)
+if (expState == Moving) -> this is called inside of a migration function
+    assert(if id.level == vertex: id is locekd in shared mode)
     assert(clusterEntry[loc.offset].state == moving)
-    clusterEntry[loc.offset].state.atomicStore(Invalid)
-    // updating location in buffer is handled by the caller
-    oldNumDeleted = clusterEntry.FAS(numDeleted, 1)
-    assert oldNumDeleted > 0
-    if (clusterEntry.size - oldNumDeleted - 1 < clusterMinSize):
-         succ = CAS clusterEntry.state: ??? -> UIP -> update in progress
-         if (succ):
-            UpgradeAccessToExclusive(clusterEntry)
-            if (clusterEntry.size - oldNumDeleted - 1 < clusterMinSize):
-                Merge(clusterEntry)
-            clusterEntry.state = ???
-    Unlock(clusterEntry)
+    clusterEntry[loc.offset].state.atomicStore(targetState)
     return Succ
 
 assert(expState == Valid)
@@ -151,46 +93,121 @@ assert(expState == Valid)
 // exclusive lock on the cluster which means that at this point the location is the latest location! Therefore, if this is a vertex, we should be
 // able to use atomicStore instead of CAS.
 if id.level == vertex:
-    assert(clusterEntry[loc.offset].id == id)
-    assert(clusterEntry[loc.offset].state == valid)
-    clusterEntry[loc.offset].state.atomicStore(Invalid)
-    Buffer.UpdateVectorLocation(id, INVALID_OFFSET, INVALID_Version, INVALID_CLUSTERID)
-    oldNumDeleted = clusterEntry.FAS(numDeleted, 1)
+    if (targetState == Invalid):
+        // deletion
+        assert(id is locked in exclusive mode)
+        assert(clusterEntry[loc.offset].state == valid)
+        clusterEntry[loc.offset].state.atomicStore(Invalid)
+        return Succ
+    else:
+        assert(id is locked in shared mode)
+        assert(clusterEntry[loc.offset].state != Invalid)
+
+return CAS clusterEntry[loc.offset].state: expState/Valid -> targetState
+```
+
+## Core:
+### InsertInto:
+* Inserts a vector into a cluster
+* Parameters:
+  + Vector[in]: vector -> vector data & vector Id pairs
+  + clusterEntry[in]: container  -> locked in shared mode
+  + bool[in] releaseCluster
+* Returns:
+  + Status
+```
+oldSize = FAA(clusterEntry.size, vectors.size) -> reserve some space
+if (oldSize+vectors.size > clusterMaxSize):
+    // cluster is full and we need to either compact or split
+    succ = CAS clusterEntry.state: ??? -> UIP -> update in progress
+    if (succ):
+        UpgradeAccessToExclusive(clusterEntry)
+        if ((clusterEntry.size - clusterEntry.numDeleted) * someFactor(?) <= clusterMaxSize):
+            compact&insert(clusterEntry, vectors, statusList)
+        else:
+            split&insert(clusterEntry, vectors, statusList)
+        if releaseCluster:
+           clusterEntry.state = ???
+           Unlock&SignalAll(clusterEntry)
+        else:
+           DowngradeToShared(clusterEntry)
+           clusterEntry.state = ???
+           SignallAll(clusterEntry)
+        return Success
+    else:
+        WaitForMajorUpdate(clusterEntry)
+        if releaseCluster: Unlock(clusterEntry)
+        return Failed
+
+copy(vectors.data, clusterEntry.cluster.vectorAddr(oldSize))
+foreach v in vectors:
+    clusterEntry.cluster.id[oldSize] = v.id
+    clusterEntry.cluster.state[oldSize].AtomicStore(Valid)
+    Buffer.UpdateVectorLocation(v.id, oldSize, clusterEntry.version, clusterEntry.id)
+    oldSize++
+if releaseCluster: Unlock(clusterEntry)
+return Succ
+```
+
+### InsertInto:
+* Inserts a vector into a cluster
+* Parameters:
+  + Vector[in]: vector -> vector data & vector Id pairs
+  + Vector ID[in]: containerId  -> locked in shared mode
+* Returns:
+  + Status
+```
+container = ReadBufferEntry(containerId, Shared, blocking=true) -> locks the page in shared mode
+if blocked
+// todo: merge and split also change the location but they do not lock the child in shared mode!!!!!
+```
+
+### DeleteFrom:
+* deletes a vector from a cluster
+* Parameters:
+  + Vector ID[in]: id
+  + clusterEntry[in]: container  -> locked in shared mode
+  + Expected Vector State[in]: expState -> [Valid, Moving]
+  + bool[in] releaseCluster
+  + Location[in]: loc -> vector location in container
+* Returns:
+  + Status
+```
+state = failed
+if (expState == Moving or id.level == vertex):
+    state = ChangeVectorState(id, loc, container, expState, Invalid)
+    assert(state == succ)
+else:
+    if loc.containerId != containerId:
+        state = false
+        if releaseCluster: Unlock(container)
+        return state
+    assert(container[loc.offset].id == id)
+    state = ChangeVectorState(id, loc, container, Valid, Invalid)
+
+if state == succ:
+    if (expState != Moving): Buffer.UpdateVectorLocation(id, INVALID_OFFSET, INVALID_Version, INVALID_CLUSTERID)
+    oldNumDeleted = container.FAS(numDeleted, 1)
     assert oldNumDeleted > 0
-    if (clusterEntry.size - oldNumDeleted - 1 < clusterMinSize):
-         succ = CAS clusterEntry.state: ??? -> UIP -> update in progress
+    if (container.size - oldNumDeleted - 1 < clusterMinSize):
+         succ = CAS container.state: ??? -> UIP -> update in progress
          if (succ):
             UpgradeAccessToExclusive(clusterEntry)
             if (clusterEntry.size - oldNumDeleted - 1 < clusterMinSize):
                 Merge(clusterEntry)
-            clusterEntry.state = ???
-    Unlock(clusterEntry)
-    return Succ
-
-while (true):
-    if loc.containerId != containerId:
-        // The cluster has been either deleted or moved
-        Unlock(clusterEntry)
-        return Failed
-    assert(clusterEntry[loc.offset].id == id) -> even for inplace update we just set the vector to invalid
-    
-    succ = CAS clusterEntry[loc.offset].state: expState/Valid -> Invalid
-    if succ:
-         Buffer.UpdateVectorLocation(id, INVALID_OFFSET, INVALID_Version, INVALID_CLUSTERID)
-         oldNumDeleted = clusterEntry.FAS(numDeleted, 1)
-         assert oldNumDeleted > 0
-         if (clusterEntry.size - oldNumDeleted - 1 < clusterMinSize):
-             succ = CAS clusterEntry.state: ??? -> UIP -> update in progress
-             if (succ):
-                UpgradeAccessToExclusive(clusterEntry)
-                if (clusterEntry.size - oldNumDeleted - 1 < clusterMinSize):
-                    Merge(clusterEntry)
-                clusterEntry.state = ???
-        Unlock(clusterEntry)
+            if releaseCluster:
+               clusterEntry.state = ???
+               Unlock&SignalAll(clusterEntry)
+            else:
+               DowngradeToShared(clusterEntry)
+               clusterEntry.state = ???
+               SignallAll(clusterEntry)
         return Succ
-    else:
-         Unlock(clusterEntry)
-         return Failed
+    if releaseCluster: Unlock(container)
+    return Succ
+else:
+   if releaseCluster: Unlock(container)
+   return failed
 ```
 
 ### Migration:
@@ -204,43 +221,79 @@ while (true):
 * Returns:
   + Status
 ```
-if (id.level > vector)
+if (id.level == vertex)
     succ = TryLockCluster(id, Shared) -> locks the page in shared mode
     if (!succ)
        return failed
 
-oldContainerEntry = ReadBufferEntry(oldContainerId, Shared, blocking=true) -> locks the page in shared mode
-loc = Buffer.GetLocation(id)
-if loc.containerId != containerId or oldContainerExpVersion!= loc.containerVersion:
-    // the vector is deleted or migrated or the container was updated(the centroid has changed)
-    Unlock(oldContainerEntry)
-    UnlockIfNeeded(id)
-    return Failed
+if (oldContainerId < newContainerId):
+    oldContainerEntry = ReadBufferEntry(oldContainerId, Shared, blocking=true) -> locks the page in shared mode
+    loc = Buffer.GetLocation(id)
+    if loc.containerId != oldContainerId or oldContainerExpVersion != loc.containerVersion:
+        // the vector is deleted or migrated or the container was updated(the centroid has changed)
+        Unlock(oldContainerEntry)
+        UnlockIfNeeded(id)
+        return Failed
+    assert(loc.containerVersion == oldContainerEntry.version)
+    newContainerEntry = ReadBufferEntry(newContainerId, Shared, blocking=true) -> locks the page in shared mode
+    if newContainerExpVersion != newContainerEntry.version:
+        // the vector is deleted or migrated or the container was updated(the centroid has changed)
+        Unlock(newContainerEntry)
+        Unlock(oldContainerEntry)
+        UnlockIfNeeded(id)
+        return Failed
+else:
+    same thing in the reverse order(first lock the newContainer)
 
 assert(oldContainerEntry[loc.offset].id == id)
-succ = CAS oldContainerEntry[loc.offset].state: Valid -> Moving
-oldCluster = Pin(oldContainerId)
-Unlock(oldContainerEntry)
+succ = ChangeVectorState(id, loc, oldContainerEntry, Valid, Moving)
 if !succ:
+     Unlock(oldContainerEntry, newContainerEntry) // I have to unlock in the reverse order that they were locked -> todo: need if check
      UnlockIfNeeded(id)
-     Unpin(oldContainerId)
      return Failed
 
-succ= InsertInto([oldCluster[id], id], newContainerId, newContainerExpVersion)
-Unpin(oldContainerId)
-if !succ:
-     // todo problem: what if the oldContainer has a major update at this time and the location is changed? this can also affect the location of the
-     // vector and overwrite it unless we do not update it at insert in this case!
-     oldContainerEntry = ReadBufferEntry(oldContainerId, Shared, blocking=true)
-     loc = Buffer.GetLocation(id)
-     assert(loc.containerId == oldContainerId)
-     assert(oldContainerEntry[loc.offset].id == id)
-     assert(oldContainerEntry[loc.offset].state == moving)
-     oldContainerEntry[loc.offset].state.atomicStore(Valid)
-     Unlock(oldContainerEntry)
-     UnlockIfNeeded(id)
-     return Failed
-???????
+succ = InsertInto([oldCluster[id], id], newContainerEntry, releaseCluster=false)
+ChangeVectorState(id, loc, oldContainerEntry, Moving, succ ? Invalid : Valid)
+Unlock(oldContainerEntry, newContainerEntry) // I have to unlock in the reverse order that they were locked -> todo: need if check
+UnlockIfNeeded(id)
+
+return succ
+```
+
+### Compact&Insert:
+* Inserts a vector into a cluster
+* Parameters:
+  + Vector[in]: vectors -> vector data & vector Id pairs
+  + clusterEntry[in]: container  -> locked in exclusive mode
+* Returns:
+  + N/A
+```
+newCluster = AllocateMemory&Init()
+foreach v in container:
+    if v.isValid:
+        newCluster.simpleInsert(v)
+foreach v in vectors:
+    newCluster.simpleInsert(v)
+container.UpdateClusterPtr(container, newCluster)
+foreach v in newCluster:
+    Buffer.UpdateVectorLocation(v.id, v.offset, newCluster.version, container.id)
+```
+
+### Split&Insert:
+* Inserts a vector into a cluster
+* Parameters:
+  + Vector[in]: vectors -> vector data & vector Id pairs
+  + clusterEntry[in]: container  -> locked in exclusive mode
+* Returns:
+  + N/A
+```
+parents = [clusterEntry.parentid]
+newClusters = ClusteringAlgorithm(vectors) -> creates new clusters and bufferEntries and also updates the bufferEntry of the target cluster
+foreach cluster in newClusters:
+     // todo: a better solution is to use logs to find out if the parent is spitted and if so check which sibling should we insert the vectors to
+     container.UpdateClusterPtr(container, newCluster)
+foreach v in newCluster:
+    Buffer.UpdateVectorLocation(v.id, v.offset, newCluster.version, container.id)
 ```
 ## API:
 
