@@ -143,14 +143,14 @@ assert(expState == Valid)
 // we currently do not have inplace update for vectors therefore:
 // if the target vector is a vector, it is either deleted, or being moved to "another" cluster.(it cannot be in middle of insertion as the user
 // will not have the ID of the vector until after the insertion). As a result if oldState is Invalid that means that either the vector is already
-// deleted or it is moved to another cluster.
+// deleted or it is moved to another cluster and if the oldState is Moving it means that the vector is being moved to another cluster.
 // if the target vector is a cluster, then we can be sure that it is locked exclusively, as vertex deletion is considered a major update by
 // definition. Therefore, it cannot be inplace-updated(as this is also a major update result), nor can it be in middle of migration. Moreover, if
 // the oldstate is Invalid it means that the vertex was either deleted(not possible because we are deleting it right now!) or was migrated.
 // However, it is also impossible for the vertex to be migrated at this point because we have read the vertex location after getting the
 // exclusive lock on the cluster which means that at this point the location is the latest location! Therefore, if this is a vertex, we should be
 // able to use atomicStore instead of CAS.
-if id.level == vector:
+if id.level == vertex:
     assert(clusterEntry[loc.offset].id == id)
     assert(clusterEntry[loc.offset].state == valid)
     clusterEntry[loc.offset].state.atomicStore(Invalid)
@@ -227,7 +227,17 @@ if !succ:
      return Failed
 
 succ= InsertInto([oldCluster[id], id], newContainerId, newContainerExpVersion)
+Unpin(oldContainerId)
 if !succ:
+     // todo problem: what if the oldContainer has a major update at this time and the location is changed? this can also affect the location of the
+     // vector and overwrite it unless we do not update it at insert in this case!
+     oldContainerEntry = ReadBufferEntry(oldContainerId, Shared, blocking=true)
+     loc = Buffer.GetLocation(id)
+     assert(loc.containerId == oldContainerId)
+     assert(oldContainerEntry[loc.offset].id == id)
+     assert(oldContainerEntry[loc.offset].state == moving)
+     oldContainerEntry[loc.offset].state.atomicStore(Valid)
+     Unlock(oldContainerEntry)
      UnlockIfNeeded(id)
      return Failed
 ???????
