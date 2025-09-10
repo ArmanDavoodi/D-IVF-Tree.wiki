@@ -360,7 +360,7 @@ foreach cluster in newClusters:
 ```
 
 
-### Merge:
+### Merge(BGTask):
 * deletes a vertex and inserts it's vectors into the closest sibling to the vertex
 * Parameters:
   + clusterEntry[in]: target -> locked in exclusive mode
