@@ -153,13 +153,16 @@ return Succ
 * Inserts a vector into a cluster
 * Parameters:
   + Vector[in]: vector -> vector data & vector Id pairs
-  + Vector ID[in]: containerId  -> locked in shared mode
+  + Vector ID[in]: containerId
+  + Version [optional in]: expVersion
 * Returns:
   + Status
 ```
 container = ReadBufferEntry(containerId, Shared, blocking=true) -> locks the page in shared mode
-if blocked
-// todo: merge and split also change the location but they do not lock the child in shared mode!!!!!
+if blocked or expVersion != container.version:
+    Unlock(container)
+    return failed
+return InsertInto(vector, container, releaseCluster=True)
 ```
 
 ### DeleteFrom:
@@ -253,8 +256,12 @@ if !succ:
      return Failed
 
 succ = InsertInto([oldCluster[id], id], newContainerEntry, releaseCluster=false)
-ChangeVectorState(id, loc, oldContainerEntry, Moving, succ ? Invalid : Valid)
-Unlock(oldContainerEntry, newContainerEntry) // I have to unlock in the reverse order that they were locked -> todo: need if check
+Unlock(newContainerEntry)
+if (succ):
+    DeleteFrom(id, oldCluster, Moving, releaseCluster=false, loc)
+else:
+    ChangeVectorState(id, loc, oldContainerEntry, Moving, Valid)
+Unlock(oldContainerEntry)
 UnlockIfNeeded(id)
 
 return succ
@@ -283,17 +290,38 @@ foreach v in newCluster:
 * Inserts a vector into a cluster
 * Parameters:
   + Vector[in]: vectors -> vector data & vector Id pairs
-  + clusterEntry[in]: container  -> locked in exclusive mode
+  + clusterEntry[in]: target -> locked in exclusive mode
 * Returns:
   + N/A
 ```
-parents = [clusterEntry.parentid]
-newClusters = ClusteringAlgorithm(vectors) -> creates new clusters and bufferEntries and also updates the bufferEntry of the target cluster
+newClusters = ClusteringAlgorithm(target, vectors) -> creates new clusters and bufferEntries and also updates the bufferEntry of the target cluster all locked in shared mode -> this also updates the bufferEntry for the target cluster and creates new entries for new clusters
+// todo optimization: can we downgrade the lock on the target cluster after clustering because it is basically a migration problem now
+if (target == root):
+    ExpandTree(newClusters)
+    return
+targetLoc = Buffer.GetLocation(target.id)
+// todo: a better solution is to use logs to find out if the parent is spitted and if so check which sibling should we insert the vectors to
+while(!InsertInto(newClusters, targetLoc.containerId, targetLoc.containerVersion)) {usleep?} // todo: the target shoud be inplace-updated instead of just inserted
 foreach cluster in newClusters:
-     // todo: a better solution is to use logs to find out if the parent is spitted and if so check which sibling should we insert the vectors to
-     container.UpdateClusterPtr(container, newCluster)
-foreach v in newCluster:
-    Buffer.UpdateVectorLocation(v.id, v.offset, newCluster.version, container.id)
+     if cluster != target: Unlock(cluster)
+```
+
+
+### Merge:
+* deletes a vertex and inserts it's vectors into the closest sibling to the vertex
+* Parameters:
+  + clusterEntry[in]: target -> locked in exclusive mode
+* Returns:
+  + N/A
+```
+if (target == root):
+    PruneTree(
+targetLoc = Buffer.GetLocation(target.id)
+if (
+// todo: a better solution is to use logs to find out if the parent is spitted and if so check which sibling should we insert the vectors to
+while(!InsertInto(newClusters, targetLoc.containerId, targetLoc.containerVersion)) {usleep?} // todo: the target shoud be inplace-updated instead of just inserted
+foreach cluster in newClusters:
+     if cluster != target: Unlock(cluster)
 ```
 ## API:
 
