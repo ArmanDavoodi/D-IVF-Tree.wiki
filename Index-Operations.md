@@ -116,37 +116,50 @@ return CAS clusterEntry[loc.offset].state: expState/Valid -> targetState
 * Returns:
   + Status
 ```
-oldSize = FAA(clusterEntry.size, vectors.size) -> reserve some space
-if (oldSize+vectors.size > clusterMaxSize):
-    // cluster is full and we need to either compact or split
-    succ = CAS clusterEntry.state: ??? -> UIP -> update in progress
-    if (succ):
-        UpgradeAccessToExclusive(clusterEntry)
-        if ((clusterEntry.size - clusterEntry.numDeleted) * someFactor(?) <= clusterMaxSize):
-            compact&insert(clusterEntry, vectors, statusList)
-        else:
-            split&insert(clusterEntry, vectors, statusList)
-        if releaseCluster:
-           clusterEntry.state = ???
-           Unlock&SignalAll(clusterEntry)
-        else:
-           DowngradeToShared(clusterEntry)
-           clusterEntry.state = ???
-           SignallAll(clusterEntry)
-        return Success
-    else:
-        WaitForMajorUpdate(clusterEntry)
-        if releaseCluster: Unlock(clusterEntry)
-        return Failed
+while (true):
+    oldSize = FAA(clusterEntry.size, vectors.size) -> reserve some space
+    if (oldSize+vectors.size > clusterMaxSize):
+        FAS(clusterEntry.size, vectors.size)
+        // cluster is full and we need to either compact or split
+        succ = CAS clusterEntry.state: Stable -> Full -> split/compaction in progress
+        if (succ):
+            UpgradeAccessToExclusive(clusterEntry)
+            if ((clusterEntry.size + vectors.size - clusterEntry.numDeleted) * someFactor(1.02-1.1?) <= clusterMaxSize):
+                compact&insert(clusterEntry, vectors, statusList)
+            else if (clusterEntry.size + vectors.size - clusterEntry.numDeleted) > clusterMaxSize:
+                split&insert(clusterEntry, vectors, statusList)
+            else:
+                DowngradeToShared(clusterEntry)
+                clusterEntry.state = Stable
+                SignallAll(clusterEntry)
+                continue
 
-copy(vectors.data, clusterEntry.cluster.vectorAddr(oldSize))
-foreach v in vectors:
-    clusterEntry.cluster.id[oldSize] = v.id
-    clusterEntry.cluster.state[oldSize].AtomicStore(Valid)
-    Buffer.UpdateVectorLocation(v.id, oldSize, clusterEntry.version, clusterEntry.id)
-    oldSize++
-if releaseCluster: Unlock(clusterEntry)
-return Succ
+            if releaseCluster:
+               clusterEntry.state = Stable
+               Unlock&SignalAll(clusterEntry)
+            else:
+               DowngradeToShared(clusterEntry)
+               clusterEntry.state = Stable
+               SignallAll(clusterEntry)
+            return Success
+        else:
+            WaitForMajorUpdate(clusterEntry)
+            if (oldState == Full or oldState == Deleted):
+                if releaseCluster: Unlock(clusterEntry)
+                return Failed
+            else:
+                no split/compaction went through -> we have to recheck to see if split/compaction is needed
+                continue
+            
+
+    copy(vectors.data, clusterEntry.cluster.vectorAddr(oldSize))
+    foreach v in vectors:
+        clusterEntry.cluster.id[oldSize] = v.id
+        clusterEntry.cluster.state[oldSize].AtomicStore(Valid)
+        Buffer.UpdateVectorLocation(v.id, oldSize, clusterEntry.version, clusterEntry.id)
+        oldSize++
+    if releaseCluster: Unlock(clusterEntry)
+    return Succ
 ```
 
 ### InsertInto:
@@ -163,6 +176,62 @@ if blocked or expVersion != container.version:
     Unlock(container)
     return failed
 return InsertInto(vector, container, releaseCluster=True)
+```
+
+### PruneIfNeeded:
+* deletes a vector from a cluster
+* Parameters:
+  + clusterEntry[in]: cluster -> locked in shared mode
+  + bool[in] releaseCluster
+* Returns:
+  + N/A
+```
+    atomicRead(rootId)
+    if (container.id == rootId):
+        if (container.size - container.numDeleted == 0): // then the index should be empty and we can reset the whole index? return
+        if (container.size - container.numDeleted > 1): // no need to prune -> release the lock if needed and return
+        assert(container.size - container.numDeleted == 1)
+        succ = CAS container.state: Stable -> DIP -> delete in progress
+        if (succ):
+            UpgradeAccessToExclusive(container)
+            if (container.size - container.numDeleted == 0): // then the index should be empty and we can reset the whole index? return
+            if (container.size - container.numDeleted > 1): // no need to prune -> release the lock if needed and reset state and return
+            assert(container.size - container.numDeleted == 1)
+                
+    if ((container != root and container.size - oldNumDeleted - 1 < clusterMinSize) || (container == root and container.size - oldNumDeleted - 1 <= 1)):
+         succ = CAS container.state: Stable -> UIP -> update in progress
+         if (succ):
+            UpgradeAccessToExclusive(clusterEntry)
+            if (container == root and container.size - oldNumDeleted - 1 <= 1)
+            if (clusterEntry.size - oldNumDeleted - 1 < clusterMinSize):
+                Merge(clusterEntry)
+            if releaseCluster:
+               clusterEntry.state = Stable
+               Unlock&SignalAll(clusterEntry)
+            else:
+               DowngradeToShared(clusterEntry)
+               clusterEntry.state = Stable
+               SignallAll(clusterEntry)
+        return Succ
+    else if (container == root and container.size - oldNumDeleted - 1 <= 1):
+        succ = CAS container.state: Stable -> UIP -> update in progress
+        if (succ):
+            UpgradeAccessToExclusive(clusterEntry)
+            if (clusterEntry.size - oldNumDeleted - 1 < clusterMinSize):
+                Merge(clusterEntry)
+            if releaseCluster:
+               clusterEntry.state = Stable
+               Unlock&SignalAll(clusterEntry)
+            else:
+               DowngradeToShared(clusterEntry)
+               clusterEntry.state = Stable
+               SignallAll(clusterEntry)
+        return Succ
+    if releaseCluster: Unlock(container)
+    return Succ
+else:
+   if releaseCluster: Unlock(container)
+   return failed
 ```
 
 ### DeleteFrom:
@@ -192,28 +261,15 @@ if state == succ:
     if (expState != Moving): Buffer.UpdateVectorLocation(id, INVALID_OFFSET, INVALID_Version, INVALID_CLUSTERID)
     oldNumDeleted = container.FAS(numDeleted, 1)
     assert oldNumDeleted > 0
-    if (container.size - oldNumDeleted - 1 < clusterMinSize):
-         succ = CAS container.state: ??? -> UIP -> update in progress
-         if (succ):
-            UpgradeAccessToExclusive(clusterEntry)
-            if (clusterEntry.size - oldNumDeleted - 1 < clusterMinSize):
-                Merge(clusterEntry)
-            if releaseCluster:
-               clusterEntry.state = ???
-               Unlock&SignalAll(clusterEntry)
-            else:
-               DowngradeToShared(clusterEntry)
-               clusterEntry.state = ???
-               SignallAll(clusterEntry)
-        return Succ
-    if releaseCluster: Unlock(container)
+    
+    PruneIfNeeded(container, releaseCluster=releaseCluster)
     return Succ
 else:
    if releaseCluster: Unlock(container)
    return failed
 ```
 
-### Migration:
+### Migration(BGTask):
 * Migrates a vector from a src to a dest cluster
 * Parameters:
   + Vector ID[in]: id
