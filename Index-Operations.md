@@ -187,6 +187,7 @@ return InsertInto(vector, container, releaseCluster=True)
   + N/A
 ```
     atomicRead(rootId)
+    if (rootId.level == Leaf): // nothing to do here -> release if needed and return -> assert self==root
     if (container.id == rootId):
         if (container.size - container.numDeleted == 0): // then the index should be empty and we can reset the whole index? return
         if (container.size - container.numDeleted > 1): // no need to prune -> release the lock if needed and return
@@ -194,44 +195,40 @@ return InsertInto(vector, container, releaseCluster=True)
         succ = CAS container.state: Stable -> DIP -> delete in progress
         if (succ):
             UpgradeAccessToExclusive(container)
-            if (container.size - container.numDeleted == 0): // then the index should be empty and we can reset the whole index? return
             if (container.size - container.numDeleted > 1): // no need to prune -> release the lock if needed and reset state and return
-            assert(container.size - container.numDeleted == 1)
+            atomicRead(rootId)
+            if (rootId.level == Leaf): // nothing to do here -> release if needed or signal and go to shared ... and return -> assert self==root
+            if (container.id == rootId):
+                if (container.size - container.numDeleted == 0): // then the index should be empty and we can reset the whole index? return
+                assert(container.size - container.numDeleted == 1)
+                Buffer.UpdateVectorAddress(container.child, INVALID?)
+                rootId.atomicStore(container.childId)
+                // handle release and signal and state and return
+            else if (container.size - container.numDeleted == 0):
+                goto below where we get the exclusive lock for handling the non root case
+            else: // no need to prune -> release the lock if needed and signal and reset state and return
+        else:
+            if (state == DIP || Deleted) //someone else is/has handled it -> unlock and return? can this even happen ???
+            else if (state == Full) // waitforUnlock then goto start of function ???
+            else // assert false ???
                 
-    if ((container != root and container.size - oldNumDeleted - 1 < clusterMinSize) || (container == root and container.size - oldNumDeleted - 1 <= 1)):
-         succ = CAS container.state: Stable -> UIP -> update in progress
-         if (succ):
-            UpgradeAccessToExclusive(clusterEntry)
-            if (container == root and container.size - oldNumDeleted - 1 <= 1)
-            if (clusterEntry.size - oldNumDeleted - 1 < clusterMinSize):
-                Merge(clusterEntry)
-            if releaseCluster:
-               clusterEntry.state = Stable
-               Unlock&SignalAll(clusterEntry)
-            else:
-               DowngradeToShared(clusterEntry)
-               clusterEntry.state = Stable
-               SignallAll(clusterEntry)
-        return Succ
-    else if (container == root and container.size - oldNumDeleted - 1 <= 1):
-        succ = CAS container.state: Stable -> UIP -> update in progress
-        if (succ):
-            UpgradeAccessToExclusive(clusterEntry)
-            if (clusterEntry.size - oldNumDeleted - 1 < clusterMinSize):
-                Merge(clusterEntry)
-            if releaseCluster:
-               clusterEntry.state = Stable
-               Unlock&SignalAll(clusterEntry)
-            else:
-               DowngradeToShared(clusterEntry)
-               clusterEntry.state = Stable
-               SignallAll(clusterEntry)
-        return Succ
-    if releaseCluster: Unlock(container)
-    return Succ
-else:
-   if releaseCluster: Unlock(container)
-   return failed
+    if (container.size - container.numDeleted >= 1): // no need to prune -> release the lock if needed and return
+    succ = CAS container.state: Stable -> DIP -> delete in progress
+    if (succ):
+        UpgradeAccessToExclusive(container)
+        if (container.size - container.numDeleted > 1): // no need to prune -> release the lock if needed and return
+        atomicRead(rootId)
+        if (rootId.level == Leaf): // nothing to do here -> release if needed or signal and go to shared ... and return -> assert self==root
+        if (container.id == rootId): // goto the handling of root case ???
+        loc = GetVectorLocation(container.id)
+        parentEntry = Read(loc.containerId, Shared)
+        loc = GetVectorLocation(container.id) // need to get the location again to make sure it is not changed
+        DeleteFrom(container.id, parentEntry, Valid, releaseCluster=True, loc) // should not fail as we are deleting a vertex!
+        // handle release and signal and state and return
+    else:
+        if (state == DIP || Deleted) //someone else is/has handled it -> unlock and return? can this even happen ???
+        else if (state == Full) // waitforUnlock then goto start of function ???
+        else // assert false ???
 ```
 
 ### DeleteFrom:
