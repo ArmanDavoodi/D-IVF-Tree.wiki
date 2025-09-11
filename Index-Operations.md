@@ -178,37 +178,73 @@ if blocked or expVersion != container.version:
 return InsertInto(vector, container, releaseCluster=True)
 ```
 
-### PruneIfNeeded:
+### PruneAtRootAndRelease:
+* deletes the current root
+* Parameters:
+  + clusterEntry[in]: rootCluster -> locked in exclusive mode
+* Returns:
+  + N/A
+```
+if (container.size - container.numDeleted == 0): // then the index should be empty and we can reset the whole index? release and return
+if (container.size - container.numDeleted > 1): // then we do not need to prune and release and return
+assert(container.size - container.numDeleted == 1)
+newRootId = rootCluster.childId
+Buffer.UpdateVectorAddress(newRootId, INVALID?)
+rootId.atomicStore(newRootId)
+release rootCluster and signall
+
+newRoot = read(newRootId, shared)
+if newRoot is not deleted and newRootId == atomicRead(rootId):
+    PruneIfNeededAndRelease(newRoot)
+else: Unlock(newRoot)
+```
+
+### PruneEmptyVertexAndRelease:
+* deletes the target vertex
+* Parameters:
+  + clusterEntry[in]: cluster -> locked in exclusive mode
+* Returns:
+  + N/A
+```
+if (container.size - container.numDeleted >= 1): nothing to do -> return
+assert(container.size - container.numDeleted == 0)
+loc = buffer.GetVectorLocation(cluster.id)
+while (true):
+    parent = read(loc.containerId, Shared)
+    currLoc = buffer.GetVectorLocation(cluster.id)
+    if loc == currLoc: break
+    loc = currLoc
+    unlock(parent)
+if (parent is deleted): 
+    assert(self == rootId)
+    PruneAtRootAndRelease(container)
+    return
+assert(we are not root!)
+DeleteVectorAndReleaseParent(container.id, parentEntry, Valid, loc) // should not fail as we are deleting a vertex!
+// handle release and signal and state and return
+```
+
+### PruneIfNeededAndRelease:
 * deletes a vector from a cluster
 * Parameters:
   + clusterEntry[in]: cluster -> locked in shared mode
-  + bool[in] releaseCluster
 * Returns:
   + N/A
 ```
     atomicRead(rootId)
-    if (rootId.level == Leaf): // nothing to do here -> release if needed and return -> assert self==root
+    if (rootId.level == Leaf): // nothing to do here -> release and return -> assert self==root
     if (container.id == rootId):
-        if (container.size - container.numDeleted == 0): // then the index should be empty and we can reset the whole index? return
-        if (container.size - container.numDeleted > 1): // no need to prune -> release the lock if needed and return
-        assert(container.size - container.numDeleted == 1)
+        assert(rootId.level != leaf and we can be sure that we will remain root as changing root requires X lock on the current root and we have a
+               shared lock on it)
+        if (container.size - container.numDeleted > 1): // no need to prune -> release the lock and return
         succ = CAS container.state: Stable -> DIP -> delete in progress
         if (succ):
             UpgradeAccessToExclusive(container)
-            if (container.size - container.numDeleted > 1): // no need to prune -> release the lock if needed and reset state and return
-            atomicRead(rootId)
-            if (rootId.level == Leaf): // nothing to do here -> release if needed or signal and go to shared ... and return -> assert self==root
-            if (container.id == rootId):
-                if (container.size - container.numDeleted == 0): // then the index should be empty and we can reset the whole index? return
-                assert(container.size - container.numDeleted == 1)
-                Buffer.UpdateVectorAddress(container.child, INVALID?)
-                rootId.atomicStore(container.childId)
-                // handle release and signal and state and return
-            else if (container.size - container.numDeleted == 0):
-                goto below where we get the exclusive lock for handling the non root case
-            else: // no need to prune -> release the lock if needed and signal and reset state and return
+            assert(container.id == rootId && rootId.level != Leaf)
+            PruneAtRootAndRelease(container)
+            return
         else:
-            if (state == DIP || Deleted) //someone else is/has handled it -> unlock and return? can this even happen ???
+            if (state == DIP || Deleted) //someone else is/has handled it -> unlock and return
             else if (state == Full) // waitforUnlock then goto start of function ???
             else // assert false ???
                 
@@ -223,7 +259,7 @@ return InsertInto(vector, container, releaseCluster=True)
         loc = GetVectorLocation(container.id)
         parentEntry = Read(loc.containerId, Shared)
         loc = GetVectorLocation(container.id) // need to get the location again to make sure it is not changed
-        DeleteFrom(container.id, parentEntry, Valid, releaseCluster=True, loc) // should not fail as we are deleting a vertex!
+        DeleteVectorAndReleaseParent(container.id, parentEntry, Valid, loc) // should not fail as we are deleting a vertex!
         // handle release and signal and state and return
     else:
         if (state == DIP || Deleted) //someone else is/has handled it -> unlock and return? can this even happen ???
@@ -231,13 +267,12 @@ return InsertInto(vector, container, releaseCluster=True)
         else // assert false ???
 ```
 
-### DeleteFrom:
+### DeleteVectorAndReleaseParent:
 * deletes a vector from a cluster
 * Parameters:
   + Vector ID[in]: id
   + clusterEntry[in]: container  -> locked in shared mode
   + Expected Vector State[in]: expState -> [Valid, Moving]
-  + bool[in] releaseCluster
   + Location[in]: loc -> vector location in container
 * Returns:
   + Status
@@ -249,7 +284,7 @@ if (expState == Moving or id.level == vertex):
 else:
     if loc.containerId != containerId:
         state = false
-        if releaseCluster: Unlock(container)
+        Unlock(container)
         return state
     assert(container[loc.offset].id == id)
     state = ChangeVectorState(id, loc, container, Valid, Invalid)
@@ -259,10 +294,10 @@ if state == succ:
     oldNumDeleted = container.FAS(numDeleted, 1)
     assert oldNumDeleted > 0
     
-    PruneIfNeeded(container, releaseCluster=releaseCluster)
+    PruneIfNeededAndRelease(container)
     return Succ
 else:
-   if releaseCluster: Unlock(container)
+   Unlock(container)
    return failed
 ```
 
@@ -311,10 +346,10 @@ if !succ:
 succ = InsertInto([oldCluster[id], id], newContainerEntry, releaseCluster=false)
 Unlock(newContainerEntry)
 if (succ):
-    DeleteFrom(id, oldCluster, Moving, releaseCluster=false, loc)
+    DeleteVectorAndReleaseParent(id, oldCluster, Moving, loc)
 else:
     ChangeVectorState(id, loc, oldContainerEntry, Moving, Valid)
-Unlock(oldContainerEntry)
+    Unlock(oldContainerEntry)
 UnlockIfNeeded(id)
 
 return succ
