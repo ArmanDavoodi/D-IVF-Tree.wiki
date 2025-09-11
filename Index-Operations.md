@@ -173,14 +173,19 @@ while (true):
   + Vector[in]: vector -> vector data & vector Id pairs
   + Vector ID[in]: containerId
   + Version [optional in]: expVersion
+  + bool[in, default=false]: force
 * Returns:
   + Status
 ```
 container = ReadBufferEntry(containerId, Shared, blocking=true) -> locks the page in shared mode
-if blocked or expVersion != container.version:
+if !force and (blocked or expVersion != container.version):
     Unlock(container)
     return failed
-return InsertInto(vector, container, releaseCluster=True)
+if (!force)
+    return InsertInto(vector, container, releaseCluster=True)
+while(!InsertInto(vector, container, releaseCluster=False)): {usleep}
+Unlock(container)
+return Succ
 ```
 
 ### PruneAtRootAndRelease
@@ -368,6 +373,19 @@ foreach cluster in newClusters:
      if cluster != target: Unlock(cluster)
 ```
 
+### ExpandTree
+* Inserts a vector into a cluster
+* Parameters:
+  + Vector[in]: vectors -> vector data & vector Id pairs
+* Returns:
+  + N/A
+```
+newRoot = AlocateClusterForRootAndInit()
+atomicStore(rootId, newRootId)
+InsertInto(newRoot, vectors) // should not fail -> will lock newRoot in shared mode itself and release it later
+return
+```
+
 ## BGTasks
 ### Migration
 * Migrates a vector from a src to a dest cluster
@@ -444,6 +462,43 @@ delete all vectors from the old cluster which should execute prune
 ```
 
 ## API
+### Insert
+* Inserts a new vector to the index
+* Parameters:
+  + VectorData[in]: v
+  + Search Span[in]: span
+* Returns:
+  + VectorID
+```
+layers=[[]... [rootId]]
+VectorID id = getNewID()
+startLevel=root
+lastLevel=Leaf
+ANNSearchDetail(query=v, k = 1, ins = span, lns = 1, startLevel=startLevel, lastLevel=lastLevel, sorted=none, layers)
+InsertInto([v, id],  layers[leaf][0](only element), force=True) //todo: increase accuracy by not force insert and retry ANNSearch at a previous layer when failed
+return id
+```
 
+### Delete
+* Deletes a vector from the index
+* Parameters:
+  + VectorID[in]: id
+* Returns:
+  + status
+```
 
+```
+
+### ANNSearch
+* Parameters:
+  + VectorData[in]: query
+  + Number of requested neighbors[in]: k
+  + Internal Node Search Span[in]: ins 
+  + Leaf Node Search Span[in]: lns
+  + sorted type[in]: st -> {none, most_similar, least_similar}
+* Returns:
+  + a List of VectorIDs and their distance
+```
+
+```
 # Single MN - Multiple CNs
