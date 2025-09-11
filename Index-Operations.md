@@ -18,6 +18,8 @@ foreach clusterId in ul:
     c <- read&pin(clusterId)
     foreach vector in c:
         if vector is not visible: continue
+        check if vectorId is already inserted into the list before the call to this function then continue
+        // todo: this can hurt accuracy!
         ll.push(dist(vector.data, q), vector.id)
         if ll.size > n: ll.popFarthest()
     unpin(c)
@@ -157,7 +159,6 @@ while (true):
     copy(vectors.data, clusterEntry.cluster.vectorAddr(oldSize))
     foreach v in vectors:
         clusterEntry.cluster.id[oldSize] = v.id
-        clusterEntry.cluster[oldSize].MSN = v.MSN // if the vector is marked then assert v.MSN == clusterEntry.cluster[MarkedOffset].MSN + 1
         clusterEntry.cluster.state[oldSize].AtomicStore(Valid)
         Buffer.UpdateVectorLocation(v.id, oldSize, clusterEntry.version, clusterEntry.id)
         oldSize++
@@ -319,7 +320,7 @@ foreach v in container:
     if v.isValid && v.id != markedId:
         newCluster.simpleInsert(v)
 foreach v in vectors:
-    newCluster.simpleInsert(v) // also handles MSN and ID and etc
+    newCluster.simpleInsert(v)
 container.UpdateClusterPtr(container, newCluster)
 foreach v in newCluster:
     Buffer.UpdateVectorLocation(v.id, v.offset, newCluster.version, container.id)
