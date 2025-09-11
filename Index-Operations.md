@@ -1,6 +1,6 @@
 # Single Node - Multi-Threaded
-## Helpers:
-### SearchLayer:
+## Helpers
+### SearchLayer
 * checks all of the vectors in the upper layer cluster and fills the lower layer with the closest vectors
 * Parameters:
   + Query Vector[in]: q
@@ -23,7 +23,7 @@ foreach clusterId in ul:
     unpin(c)
 ```
 
-### ANNSearchDetail:
+### ANNSearchDetail
 * Starts an ANN search from the root of the tree and goes down to the last level returning the ANN of the query vector in that level.
 * Parameters:
   + Query Vector[in]: q
@@ -57,7 +57,7 @@ while (currentLevel > lastLevel):
     sort(layers[currentLevel], st)
 ```
 
-### ChangeVectorState:
+### ChangeVectorState
 * Updates a vectors state
 * Parameters:
   + Vector ID[in]: id
@@ -106,8 +106,8 @@ if id.level == vertex:
 return CAS clusterEntry[loc.offset].state: expState/Valid -> targetState
 ```
 
-## Core:
-### InsertInto:
+## Core
+### InsertInto
 * Inserts a vector into a cluster
 * Parameters:
   + Vector[in]: vector -> vector data & vector Id pairs
@@ -166,7 +166,7 @@ while (true):
     return Succ
 ```
 
-### InsertInto:
+### InsertInto
 * Inserts a vector into a cluster
 * Parameters:
   + Vector[in]: vector -> vector data & vector Id pairs
@@ -182,7 +182,7 @@ if blocked or expVersion != container.version:
 return InsertInto(vector, container, releaseCluster=True)
 ```
 
-### PruneAtRootAndRelease:
+### PruneAtRootAndRelease
 * deletes the current root
 * Parameters:
   + clusterEntry[in]: rootCluster -> locked in exclusive mode
@@ -203,7 +203,7 @@ if newRoot is not deleted and newRootId == atomicRead(rootId):
 else: Unlock(newRoot)
 ```
 
-### PruneEmptyVertexAndRelease:
+### PruneEmptyVertexAndRelease
 * deletes the target vertex
 * Parameters:
   + clusterEntry[in]: cluster -> locked in exclusive mode
@@ -228,7 +228,7 @@ DeleteVectorAndReleaseParent(container.id, parentEntry, Valid, loc, updateLocati
 // handle release and signal and state and return
 ```
 
-### PruneIfNeededAndRelease:
+### PruneIfNeededAndRelease
 * deletes a vector from a cluster
 * Parameters:
   + clusterEntry[in]: cluster -> locked in shared mode
@@ -269,7 +269,7 @@ DeleteVectorAndReleaseParent(container.id, parentEntry, Valid, loc, updateLocati
         else // assert false ???
 ```
 
-### DeleteVectorAndReleaseParent:
+### DeleteVectorAndReleaseParent
 * deletes a vector from a cluster
 * Parameters:
   + Vector ID[in]: id
@@ -305,61 +305,7 @@ else:
    return failed
 ```
 
-### Migration(BGTask):
-* Migrates a vector from a src to a dest cluster
-* Parameters:
-  + Vector ID[in]: id
-  + ContainerVersion[in]: oldContainerExpVersion
-  + ContainerVersion[in]: newContainerExpVersion
-  + Vector ID[in]: oldContainerId
-  + Vector ID[in]: newContainerId
-* Returns:
-  + Status
-```
-if (id.level == vertex)
-    succ = TryLockCluster(id, Shared) -> locks the page in shared mode
-    if (!succ)
-       return failed
-
-if (oldContainerId < newContainerId):
-    oldContainerEntry = ReadBufferEntry(oldContainerId, Shared, blocking=true) -> locks the page in shared mode
-    loc = Buffer.GetLocation(id)
-    if loc.containerId != oldContainerId or oldContainerExpVersion != loc.containerVersion:
-        // the vector is deleted or migrated or the container was updated(the centroid has changed)
-        Unlock(oldContainerEntry)
-        UnlockIfNeeded(id)
-        return Failed
-    assert(loc.containerVersion == oldContainerEntry.version)
-    newContainerEntry = ReadBufferEntry(newContainerId, Shared, blocking=true) -> locks the page in shared mode
-    if newContainerExpVersion != newContainerEntry.version:
-        // the vector is deleted or migrated or the container was updated(the centroid has changed)
-        Unlock(newContainerEntry)
-        Unlock(oldContainerEntry)
-        UnlockIfNeeded(id)
-        return Failed
-else:
-    same thing in the reverse order(first lock the newContainer)
-
-assert(oldContainerEntry[loc.offset].id == id)
-succ = ChangeVectorState(id, loc, oldContainerEntry, Valid, Moving)
-if !succ:
-     Unlock(oldContainerEntry, newContainerEntry) // I have to unlock in the reverse order that they were locked -> todo: need if check
-     UnlockIfNeeded(id)
-     return Failed
-
-succ = InsertInto([oldCluster[id], id], newContainerEntry, releaseCluster=false)
-Unlock(newContainerEntry)
-if (succ):
-    DeleteVectorAndReleaseParent(id, oldCluster, Moving, loc, updateLocation=False)
-else:
-    ChangeVectorState(id, loc, oldContainerEntry, Moving, Valid)
-    Unlock(oldContainerEntry)
-UnlockIfNeeded(id)
-
-return succ
-```
-
-### Compact&Insert:
+### Compact&Insert
 * Inserts a vector into a cluster
 * Parameters:
   + Vector[in]: vectors -> vector data & vector Id pairs
@@ -379,7 +325,7 @@ foreach v in newCluster:
     Buffer.UpdateVectorLocation(v.id, v.offset, newCluster.version, container.id)
 ```
 
-### Split&Insert:
+### Split&Insert
 * Inserts a vector into a cluster
 * Parameters:
   + Vector[in]: vectors -> vector data & vector Id pairs
@@ -421,24 +367,82 @@ foreach cluster in newClusters:
      if cluster != target: Unlock(cluster)
 ```
 
+## BGTasks
+### Migration
+* Migrates a vector from a src to a dest cluster
+* Parameters:
+  + Vector ID[in]: id
+  + ContainerVersion[in]: oldContainerExpVersion
+  + ContainerVersion[in]: newContainerExpVersion
+  + Vector ID[in]: oldContainerId
+  + Vector ID[in]: newContainerId
+* Returns:
+  + Status
+```
+if (id.level == vertex)
+    succ = TryLockCluster(id, Shared) -> locks the page in shared mode
+    if (!succ)
+       return failed
 
-### Merge(BGTask):
+// todo use logs to handle the case where versions do not match
+if (oldContainerId < newContainerId):
+    oldContainerEntry = ReadBufferEntry(oldContainerId, Shared, blocking=true) -> locks the page in shared mode
+    loc = Buffer.GetLocation(id)
+    if loc.containerId != oldContainerId or oldContainerExpVersion != loc.containerVersion:
+        // the vector is deleted or migrated or the container was updated(the centroid has changed)
+        Unlock(oldContainerEntry)
+        UnlockIfNeeded(id)
+        return Failed
+    assert(loc.containerVersion == oldContainerEntry.version)
+    newContainerEntry = ReadBufferEntry(newContainerId, Shared, blocking=true) -> locks the page in shared mode
+    if newContainerExpVersion != newContainerEntry.version:
+        // the vector is deleted or migrated or the container was updated(the centroid has changed)
+        Unlock(newContainerEntry)
+        Unlock(oldContainerEntry)
+        UnlockIfNeeded(id)
+        return Failed
+else:
+    same thing in the reverse order(first lock the newContainer)
+
+assert(oldContainerEntry[loc.offset].id == id)
+succ = ChangeVectorState(id, loc, oldContainerEntry, Valid, Moving)
+if !succ:
+     Unlock(oldContainerEntry, newContainerEntry) // I have to unlock in the reverse order that they were locked -> todo: need if check
+     UnlockIfNeeded(id)
+     return Failed
+
+succ = InsertInto([oldCluster[id], id], newContainerEntry, releaseCluster=false)
+Unlock(newContainerEntry)
+if (succ):
+    DeleteVectorAndReleaseParent(id, oldCluster, Moving, loc, updateLocation=False)
+else:
+    ChangeVectorState(id, loc, oldContainerEntry, Moving, Valid)
+    Unlock(oldContainerEntry)
+UnlockIfNeeded(id)
+
+return succ
+```
+
+### Merge
 * deletes a vertex and inserts it's vectors into the closest sibling to the vertex
 * Parameters:
-  + clusterEntry[in]: target -> locked in exclusive mode
+  + ContainerVersion[in]: oldContainerExpVersion
+  + ContainerVersion[in]: newContainerExpVersion
+  + Vector ID[in]: oldContainerId
+  + Vector ID[in]: newContainerId
 * Returns:
   + N/A
 ```
-if (target == root):
-    PruneTree(
-targetLoc = Buffer.GetLocation(target.id)
-if (
-// todo: a better solution is to use logs to find out if the parent is spitted and if so check which sibling should we insert the vectors to
-while(!InsertInto(newClusters, targetLoc.containerId, targetLoc.containerVersion)) {usleep?} // todo: the target shoud be inplace-updated instead of just inserted
-foreach cluster in newClusters:
-     if cluster != target: Unlock(cluster)
+// todo use logs to handle the case where versions do not match
+Lock both clusters in order of id -> the smaller cluster will be locked in X mode and the larger one in the shared mode
+Check versions match
+Mark every vector in small cluster as Moving
+Insert them all into the other cluster(if failed unlock and abort -> version has changed)
+Unlock target cluster
+delete all vectors from the old cluster which should execute prune
 ```
-## API:
+
+## API
 
 
 # Single MN - Multiple CNs
