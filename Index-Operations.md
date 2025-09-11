@@ -112,6 +112,7 @@ return CAS clusterEntry[loc.offset].state: expState/Valid -> targetState
 * Parameters:
   + Vector[in]: vector -> vector data & vector Id pairs
   + clusterEntry[in]: container  -> locked in shared mode
+  + markedForInplaceUpdate[optinal input]: markedId, markedOffset
   + bool[in] releaseCluster
 * Returns:
   + Status
@@ -125,9 +126,9 @@ while (true):
         if (succ):
             UpgradeAccessToExclusive(clusterEntry)
             if ((clusterEntry.size + vectors.size - clusterEntry.numDeleted) * someFactor(1.02-1.1?) <= clusterMaxSize):
-                compact&insert(clusterEntry, vectors, statusList)
+                compact&insert(clusterEntry, vectors, statusList, markedId[opt], markedOffset[opt])
             else if (clusterEntry.size + vectors.size - clusterEntry.numDeleted) > clusterMaxSize:
-                split&insert(clusterEntry, vectors, statusList)
+                split&insert(clusterEntry, vectors, statusList, markedId[opt], markedOffset[opt])
             else:
                 DowngradeToShared(clusterEntry)
                 clusterEntry.state = Stable
@@ -144,20 +145,23 @@ while (true):
             return Success
         else:
             WaitForMajorUpdate(clusterEntry)
-            if (oldState == Full or oldState == Deleted):
+            if (oldState == Full or oldState == Deleted(can it happen?)):
                 if releaseCluster: Unlock(clusterEntry)
                 return Failed
-            else:
+            else if (oldState == DIP(can it happen?)):
+                // we can retry and if delete went through then CAS will fail as state will be deleted
                 no split/compaction went through -> we have to recheck to see if split/compaction is needed
                 continue
-            
+            else: assert false?
 
     copy(vectors.data, clusterEntry.cluster.vectorAddr(oldSize))
     foreach v in vectors:
         clusterEntry.cluster.id[oldSize] = v.id
+        clusterEntry.cluster[oldSize].MSN = v.MSN // if the vector is marked then assert v.MSN == clusterEntry.cluster[MarkedOffset].MSN + 1
         clusterEntry.cluster.state[oldSize].AtomicStore(Valid)
         Buffer.UpdateVectorLocation(v.id, oldSize, clusterEntry.version, clusterEntry.id)
         oldSize++
+    clusterEntry.cluster.state[markedOffset].AtomicStore(Invalid)
     if releaseCluster: Unlock(clusterEntry)
     return Succ
 ```
@@ -220,7 +224,7 @@ if (parent is deleted):
     PruneAtRootAndRelease(container)
     return
 assert(we are not root!)
-DeleteVectorAndReleaseParent(container.id, parentEntry, Valid, loc) // should not fail as we are deleting a vertex!
+DeleteVectorAndReleaseParent(container.id, parentEntry, Valid, loc, updateLocation=True) // should not fail as we are deleting a vertex!
 // handle release and signal and state and return
 ```
 
@@ -247,22 +251,20 @@ DeleteVectorAndReleaseParent(container.id, parentEntry, Valid, loc) // should no
             if (state == DIP || Deleted) //someone else is/has handled it -> unlock and return
             else if (state == Full) // waitforUnlock then goto start of function ???
             else // assert false ???
-                
-    if (container.size - container.numDeleted >= 1): // no need to prune -> release the lock if needed and return
+    if (container.size - container.numDeleted >= 1): Unlock and return
     succ = CAS container.state: Stable -> DIP -> delete in progress
     if (succ):
         UpgradeAccessToExclusive(container)
-        if (container.size - container.numDeleted > 1): // no need to prune -> release the lock if needed and return
+        if (container.size - container.numDeleted >= 1): // no need to prune -> release the lock if needed and return
         atomicRead(rootId)
-        if (rootId.level == Leaf): // nothing to do here -> release if needed or signal and go to shared ... and return -> assert self==root
-        if (container.id == rootId): // goto the handling of root case ???
-        loc = GetVectorLocation(container.id)
-        parentEntry = Read(loc.containerId, Shared)
-        loc = GetVectorLocation(container.id) // need to get the location again to make sure it is not changed
-        DeleteVectorAndReleaseParent(container.id, parentEntry, Valid, loc) // should not fail as we are deleting a vertex!
-        // handle release and signal and state and return
+        if (rootId.level == Leaf): // nothing to do here -> release and signal ... and return -> assert self==root
+        if (container.id == rootId):
+            PruneAtRootAndRelease(container)
+        else:
+            PruneEmptyVertexAndRelease(container)
+        return
     else:
-        if (state == DIP || Deleted) //someone else is/has handled it -> unlock and return? can this even happen ???
+        if (state == DIP || Deleted) //someone else is/has handled it -> unlock and return
         else if (state == Full) // waitforUnlock then goto start of function ???
         else // assert false ???
 ```
@@ -273,11 +275,13 @@ DeleteVectorAndReleaseParent(container.id, parentEntry, Valid, loc) // should no
   + Vector ID[in]: id
   + clusterEntry[in]: container  -> locked in shared mode
   + Expected Vector State[in]: expState -> [Valid, Moving]
+  + bool[in]: updateLocation
   + Location[in]: loc -> vector location in container
 * Returns:
   + Status
 ```
 state = failed
+if (expState == Moving) assert(updateLocation == false)
 if (expState == Moving or id.level == vertex):
     state = ChangeVectorState(id, loc, container, expState, Invalid)
     assert(state == succ)
@@ -290,7 +294,7 @@ else:
     state = ChangeVectorState(id, loc, container, Valid, Invalid)
 
 if state == succ:
-    if (expState != Moving): Buffer.UpdateVectorLocation(id, INVALID_OFFSET, INVALID_Version, INVALID_CLUSTERID)
+    if (updateLocation): Buffer.UpdateVectorLocation(id, INVALID_OFFSET, INVALID_Version, INVALID_CLUSTERID)
     oldNumDeleted = container.FAS(numDeleted, 1)
     assert oldNumDeleted > 0
     
@@ -346,7 +350,7 @@ if !succ:
 succ = InsertInto([oldCluster[id], id], newContainerEntry, releaseCluster=false)
 Unlock(newContainerEntry)
 if (succ):
-    DeleteVectorAndReleaseParent(id, oldCluster, Moving, loc)
+    DeleteVectorAndReleaseParent(id, oldCluster, Moving, loc, updateLocation=False)
 else:
     ChangeVectorState(id, loc, oldContainerEntry, Moving, Valid)
     Unlock(oldContainerEntry)
@@ -360,15 +364,16 @@ return succ
 * Parameters:
   + Vector[in]: vectors -> vector data & vector Id pairs
   + clusterEntry[in]: container  -> locked in exclusive mode
+  + markedForInplaceUpdate[optinal input]: markedId, markedOffset
 * Returns:
   + N/A
 ```
 newCluster = AllocateMemory&Init()
 foreach v in container:
-    if v.isValid:
+    if v.isValid && v.id != markedId:
         newCluster.simpleInsert(v)
 foreach v in vectors:
-    newCluster.simpleInsert(v)
+    newCluster.simpleInsert(v) // also handles MSN and ID and etc
 container.UpdateClusterPtr(container, newCluster)
 foreach v in newCluster:
     Buffer.UpdateVectorLocation(v.id, v.offset, newCluster.version, container.id)
@@ -379,17 +384,39 @@ foreach v in newCluster:
 * Parameters:
   + Vector[in]: vectors -> vector data & vector Id pairs
   + clusterEntry[in]: target -> locked in exclusive mode
+  + markedForInplaceUpdate[optinal input]: markedId, markedOffset
 * Returns:
   + N/A
 ```
-newClusters = ClusteringAlgorithm(target, vectors) -> creates new clusters and bufferEntries and also updates the bufferEntry of the target cluster all locked in shared mode -> this also updates the bufferEntry for the target cluster and creates new entries for new clusters
-// todo optimization: can we downgrade the lock on the target cluster after clustering because it is basically a migration problem now
+newClusters = ClusteringAlgorithm(target, vectors, markedId, markedOffset) -> creates new clusters and bufferEntries and also updates the bufferEntry of the target cluster all locked in shared mode -> this also updates the bufferEntry for the target cluster and creates new entries for new clusters -> moreover it ignores the markedId/markedOffset and uses the appropriate vecotr in vectors if these parameters are provided -> location is also updated for them
 if (target == root):
     ExpandTree(newClusters)
     return
-targetLoc = Buffer.GetLocation(target.id)
+// todo optimization: can we downgrade the lock on the target cluster after clustering because it is basically a migration problem now?? -> In this case
+// we have a S lock on parent and S lock on target so it may be migrated and we do not want that!
+
 // todo: a better solution is to use logs to find out if the parent is spitted and if so check which sibling should we insert the vectors to
-while(!InsertInto(newClusters, targetLoc.containerId, targetLoc.containerVersion)) {usleep?} // todo: the target shoud be inplace-updated instead of just inserted
+targetLoc = Buffer.GetLocation(target.id)
+
+while(true):
+    while(true):
+        parent = Read(targetLoc.containerId, Shared)
+        currLoc = Buffer.GetLocation(target.id)
+        if currLoc == targetLoc: break
+        targetLoc = currLoc
+        Unlock(Parent)
+    if parent is deleted:
+        assert(target == root)
+        ExpandTree(newClusters)
+        return
+    // if splitted the location of target may change!
+    if (!InsertInto(newClusters, parent, release=false))
+        Unlock(parent)
+        continue
+    DeleteVectorAndReleaseParent(target.id, oldCluster, Valid, loc, updateLocation=False) // assert should succed
+   
+
+while(!InsertInto(newClusters, targetLoc.containerId, targetLoc.containerVersion, markedId=target.id, markedOffset=targetLoc.offset)) {targetLoc = Buffer.GetLocation(target.id) and usleep?}
 foreach cluster in newClusters:
      if cluster != target: Unlock(cluster)
 ```
