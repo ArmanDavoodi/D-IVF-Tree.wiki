@@ -16,13 +16,16 @@
 ```
 foreach clusterId in ul:
     c <- read&pin(clusterId)
-    foreach vector in c:
-        if vector is not visible: continue
-        check if vectorId is already inserted into the list before the call to this function then continue
-        // todo: this can hurt accuracy!
-        ll.push(dist(vector.data, q), vector.id, vector.offset, c.id)
-        if ll.size > n: ll.popFarthest()
-    unpin(c)
+    if (could read c):
+        foreach vector in c:
+            if vector is not visible: continue
+            check if vectorId is already inserted into the list before the call to this function then continue
+            // todo: this can hurt accuracy!
+            ll.push(dist(vector.data, q), vector.id, vector.offset, c.id)
+            if ll.size > n: ll.popFarthest()
+        unpin(c)
+    else:
+        remove(c) from ul -> it is deleted
 ```
 
 ### ANNSearchDetail
