@@ -20,7 +20,7 @@ foreach clusterId in ul:
         if vector is not visible: continue
         check if vectorId is already inserted into the list before the call to this function then continue
         // todo: this can hurt accuracy!
-        ll.push(dist(vector.data, q), vector.id)
+        ll.push(dist(vector.data, q), vector.id, vector.offset, c.id)
         if ll.size > n: ll.popFarthest()
     unpin(c)
 ```
@@ -173,19 +173,19 @@ while (true):
   + Vector[in]: vector -> vector data & vector Id pairs
   + Vector ID[in]: containerId
   + Version [optional in]: expVersion
-  + bool[in, default=false]: force
+  + Vector ID[optional in]: expParentId
+  + offset[optional in]: expOffset
 * Returns:
   + Status
 ```
 container = ReadBufferEntry(containerId, Shared, blocking=true) -> locks the page in shared mode
-if !force and (blocked or expVersion != container.version):
+loc = Buffer.GetLoc(container.id)
+// todo: put some checks to make sure this if statement does not happen too many times
+if blocked or expVersion != container.version or loc.containerId != expParentId or loc.offset != expOffset:
     Unlock(container)
     return failed
-if (!force)
-    return InsertInto(vector, container, releaseCluster=True)
-while(!InsertInto(vector, container, releaseCluster=False)): {usleep}
-Unlock(container)
-return Succ
+
+return InsertInto(vector, container, releaseCluster=True)
 ```
 
 ### PruneAtRootAndRelease
@@ -473,9 +473,13 @@ delete all vectors from the old cluster which should execute prune
 layers=[[]... [rootId]]
 VectorID id = getNewID()
 startLevel=root
-lastLevel=Leaf
-ANNSearchDetail(query=v, k = 1, ins = span, lns = 1, startLevel=startLevel, lastLevel=lastLevel, sorted=none, layers)
-InsertInto([v, id],  layers[leaf][0](only element), force=True) //todo: increase accuracy by not force insert and retry ANNSearch at a previous layer when failed
+ANNSearchDetail(query=v, k = 1, ins = span, lns = 1, startLevel=startLevel, lastLevel=Leaf, sorted=none, layers)
+startLevel = LeafLevel 
+while (!InsertInto([v, id],  layers[LeafLevel][0](only element),  layers[leaf][0].exploc)):
+    layers[LeafLevel ].empty
+    startLevel = LeafLevel - 1
+    ANNSearchDetail(query=v, k = 1, ins = span, lns = 1, startLevel=startLevel, lastLevel=Leaf, sorted=none, layers)
+
 return id
 ```
 
@@ -486,7 +490,14 @@ return id
 * Returns:
   + status
 ```
-
+assert(id.level == vector)
+do:
+    loc = Buffer.GetLoc(id)
+    if (loc.isDeleted):
+        return fail(already deleted/does not exist)
+    parent = Read(loc.containerId, Shared)
+while(DeleteVectorAndReleaseParent(id, parent, Valid, updateLoc=True, loc=loc))
+return Succ
 ```
 
 ### ANNSearch
@@ -499,6 +510,8 @@ return id
 * Returns:
   + a List of VectorIDs and their distance
 ```
-
+layers=[[]... [rootId]]
+ANNSearchDetail(query=query, k = k, ins = ins, lns = lns, startLevel=root, lastLevel=vector, sorted=sorted , layers)
+return layers.back()
 ```
 # Single MN - Multiple CNs
