@@ -8,24 +8,30 @@
   + Upper Layer[in]: ul -> list like structure
   + Lower Layer[in/out]: ll -> priority queue like structure
 * Returns:
-  + N/A
+  + a list of upper layer nodes that need to be reread
 * Requires:
   + All clusters in the ul should be on the same level/layer
   + ll.size cannot be larger than n
   + if initial size of ll is not 0, all clusters in ll should be in the level exactly below the clusters in the ul.
 ```
 foreach clusterId in ul:
-    c <- read&pin(clusterId)
+    c <- read&pin(clusterId) 
     if (could read c):
+        if (getLoc(clusterId) != clusterId.loc(can be found in ul)):
+            if(cachedDist != null): return [c] -> to signall the caller to reread the whole layer
+            remove(c)
+            add(c) to need reread
+            continue
         foreach vector in c:
             if vector is not visible: continue
-            check if vectorId is already inserted into the list before the call to this function then continue
-            // todo: this can hurt accuracy!
-            ll.push(dist(vector.data, q), vector.id, vector.offset, c.id)
+            check if vectorId is already inserted into the list before the call to this function and if it has a cached dist and different location
+            return [c] to signal need to reread the layer and otherwise ignore and continue
+            ll.push(dist(vector.data, q) or use cached dist if applicable, vector.id, vector.offset, c.id)
             if ll.size > n: ll.popFarthest()
         unpin(c)
     else:
-        remove(c) from ul -> it is deleted
+        remove(c) from ul -> it is deleted // todo: should we reread the upper layer?
+        if(cachedDist != null): return [c] -> to signall the caller to reread the whole layer
 ```
 
 ### ANNSearchDetail
@@ -45,7 +51,6 @@ foreach clusterId in ul:
   + startLevel should be lower than or equal to root level
   + lastLevel should be lower than startLevel
   + layers[lastLevel:rootId.level] cannot be empty lists
-  + layers[startLevel:lastLevel] should be empty lists
 ```
 currentLevel = startLevel
 while (currentLevel > lastLevel):
@@ -54,10 +59,15 @@ while (currentLevel > lastLevel):
        case InternalNode: span = ins; break
        case LeafNode: span = lns; break
        case else: error
-    SearchLayer(q, n=span, ul=layers[currentLevel], ll=layers[currentLevel - 1])
+    needReread = SearchLayer(q, n=span, ul=layers[currentLevel], ll=layers[currentLevel - 1])
     if (layers[currentLevel - 1].size == 0):
        if (currentLevel != rootLevel): layers[currentLevel] = []; currentLevel++
        continue
+    else if (needReread.notEmpty):
+       needReread = SearchLayer(q, n=span, needReread, ll=layers[currentLevel - 1], cachedDistances)
+       if (needReread.notEmpty)
+           if (currentLevel != rootLevel): layers[currentLevel] = []; currentLevel++
+           continue
     currentLevel--
     sort(layers[currentLevel], st)
 ```
