@@ -14,24 +14,21 @@
   + ll.size cannot be larger than n
   + if initial size of ll is not 0, all clusters in ll should be in the level exactly below the clusters in the ul.
 ```
-foreach clusterId in ul:
-    c <- read&pin(clusterId) 
-    if (could read c):
-        if (getLoc(clusterId) != clusterId.loc(can be found in ul)):
-            if(cachedDist != null): return [c] -> to signall the caller to reread the whole layer
-            remove(c)
-            add(c) to need reread
-            continue
-        foreach vector in c:
-            if vector is not visible: continue
-            check if vectorId is already inserted into the list before the call to this function and if it has a cached dist and different location
-            return [c] to signal need to reread the layer and otherwise ignore and continue
-            ll.push(dist(vector.data, q) or use cached dist if applicable, vector.id, vector.offset, c.id)
-            if ll.size > n: ll.popFarthest()
-        unpin(c)
-    else:
-        remove(c) from ul -> it is deleted // todo: should we reread the upper layer?
+foreach clusterId, version in ul:
+    c <- read&pin(clusterId, version) 
+    if (version is outdated or is deleted): // todo check and if it fails to many times remove it
         if(cachedDist != null): return [c] -> to signall the caller to reread the whole layer
+        remove(c)
+        add(c) to need reread
+        continue
+    foreach vector in c:(use visible size instead of reserved size for reads and read from the last vector)
+        if vector is not visible: continue
+        check if vectorId is already inserted into the list before the call to this function and if it has a cached dist and different location
+        return [c] to signal need to reread the layer and otherwise ignore and continue
+        if already seen this vectorId in the same cluster -> assert it is migrating and ignore
+        ll.push(dist(vector.data, q) or use cached dist if applicable, vector.id, vector.offset, c.id)
+        if ll.size > n: ll.popFarthest()
+    unpin(c)
 ```
 
 ### ANNSearchDetail
@@ -129,6 +126,10 @@ return CAS clusterEntry[loc.offset].state: Valid -> targetState
 * Returns:
   + Status
 ```
+// Note: we do not need a seperate outdated state as if a Migrating state has happened due to migration, it will either be completed or changed back to valid before it unlocks the page and as a result no major updates can remove in-progress migrations.
+clusterEntry.cluster.state[markedOffset].AtomicStore(Migrated) // this is to ensure that an MVCC read does not completely miss this cluster if it is read in a bad window of time. Since we still have a reference to it, we do not need to Unpin the version for marked id here.
+
+assert(clusterEntry.state != Deleted)
 while (true):
     oldSize = FAA(clusterEntry.size, vectors.size) -> reserve some space
     if (oldSize+vectors.size > clusterMaxSize):
@@ -138,9 +139,9 @@ while (true):
         if (succ):
             UpgradeAccessToExclusive(clusterEntry)
             if ((clusterEntry.size + vectors.size - clusterEntry.numDeleted) * someFactor(1.02-1.1?) <= clusterMaxSize):
-                compact&insert(clusterEntry, vectors, statusList, markedId[opt], markedOffset[opt])
+                compact&insert(clusterEntry, vectors, statusList)
             else if (clusterEntry.size + vectors.size - clusterEntry.numDeleted) > clusterMaxSize:
-                split&insert(clusterEntry, vectors, statusList, markedId[opt], markedOffset[opt])
+                split&insert(clusterEntry, vectors, statusList)
             else:
                 DowngradeToShared(clusterEntry)
                 clusterEntry.state = Stable
@@ -158,16 +159,12 @@ while (true):
         else:
             WaitForMajorUpdate(clusterEntry)
             if (oldState == Full or oldState == Deleted(can it happen?)):
+                if (oldState == Full): clusterEntry.cluster.state[markedOffset].AtomicStore(Valid)
                 if releaseCluster: Unlock(clusterEntry)
                 return Failed
             else if (oldState == DIP(can it happen?)):
-                // we can retry and if delete went through then CAS will fail as state will be deleted
-                no split/compaction went through -> we have to recheck to see if split/compaction is needed
-                continue
-            else: assert false?
-    // todo: better solution is to set this at the start of Insert and if it fails change back the state to valid similar to Migration -> this enables us to not pass marked to compaction and split.
-    // Note: we do not need a seperate outdated state as if a Migrating state has happened due to migration, it will either be completed or changed back to valid before it unlocks the page and as a result no major updates can remove in-progress migrations.
-    clusterEntry.cluster.state[markedOffset].AtomicStore(Migrated) // this is to ensure that an MVCC read does not completely miss this cluster if it is read in a bad window of time. Since we still have a reference to it, we do not need to Unpin the version for marked id here.
+                assert false?
+            else: assert false?    
     copy(vectors.data, clusterEntry.cluster.vectorAddr(oldSize))
     foreach v in vectors:
         clusterEntry.cluster.id[v.offset?] = v.id
@@ -177,7 +174,7 @@ while (true):
         clusterEntry.cluster.state[v.offset?].AtomicStore(Valid)
     clusterEntry.visibleSize.FAA(vectors.size)
     foreach v in vectors:
-        Buffer.UpdateVectorLocation(v.id, oldSize, clusterEntry.version, clusterEntry.id, UnpinOld=(v.id != markedId), PinNew=True)
+        Buffer.UpdateVectorLocation(v.id, oldSize, clusterEntry.version, clusterEntry.id, UnpinOld=True, PinNew=True)
         oldSize++
     if releaseCluster: Unlock(clusterEntry)
     return Succ
@@ -194,7 +191,7 @@ if (container.size - container.numDeleted == 0): // then the index should be emp
 if (container.size - container.numDeleted > 1): // then we do not need to prune and release and return
 assert(container.size - container.numDeleted == 1)
 newRootId = rootCluster.childId
-Buffer.UpdateVectorAddress(newRootId, INVALID?, PinNew=False? UnpinOld=False?)
+Buffer.UpdateVectorAddress(newRootId, INVALID?, PinNew=False? UnpinOld=True?)
 rootId.atomicStore(newRootId)
 rootCluster.UnpinVersion() ??? // because rootId was referencing it and now it is not?
 release rootCluster and signall
@@ -283,7 +280,6 @@ DeleteVectorAndReleaseParent(container.id, parentEntry, loc) // should not fail 
 state = failed
 assert(loc.containerId == containerId)
 assert(container[loc.offset].id == id)
-if (id.level != vertex) assert(updateVersionPin == false)
 state = ChangeVectorState(id, loc, container, Valid -> Invalid)
 if (id.level == vertex): assert(state == succ)
 
@@ -305,15 +301,13 @@ else:
 * Parameters:
   + Vector[in]: vectors -> vector data & vector Id pairs
   + clusterEntry[in]: container  -> locked in exclusive mode
-  + markedForInplaceUpdate[optinal input]: markedId, markedOffset
 * Returns:
   + N/A
 ```
 newCluster = AllocateMemory&Init() // increments the version!
 foreach v in container:
-    if v.isValid && v.id != markedId:
+    if v.isValid:
         newCluster.simpleInsert(v)
-        pinVersion(v.id, v.version)
 assert(newCluster.size > 0)
 foreach v in vectors:
     newCluster.simpleInsert(v)
@@ -326,10 +320,10 @@ if (container != root):
             if (containerLoc == Buffer.GetLoc(container.id)): break
             Unlock(parent)
         
-        if (!InsertInto(containerId[as well as newversion], 
-container.UpdateClusterPtr(container, newCluster) // todo: in this case we need to delete the old version(without caring for unpin version) which has the same version
+        if (InsertInto(containerId[as well as newversion], parent, oldContainer id and offset(as markedId and markedOffset), release=True): break
+container.UpdateClusterPtr(container, newCluster)
 foreach v in newCluster:
-    Buffer.UpdateVectorLocation(v.id, v.offset(the only affected thing), version, container.id)
+    Buffer.UpdateVectorLocation(v.id, v.offset(the only affected thing), new version, container.id, PinNew=True, UnpinOld=True)
 ```
 
 ### Split&Insert
@@ -337,11 +331,10 @@ foreach v in newCluster:
 * Parameters:
   + Vector[in]: vectors -> vector data & vector Id pairs
   + clusterEntry[in]: target -> locked in exclusive mode
-  + markedForInplaceUpdate[optinal input]: markedId, markedOffset
 * Returns:
   + N/A
 ```
-newClusters = ClusteringAlgorithm(target, vectors, markedId, markedOffset) -> creates new clusterEntrys and locks them in exclusive mode and simpleinserts vectors in them without(!!) updating their(children) meta data location -> moreover it ignores the markedId/markedOffset and uses the appropriate vecotr in vectors if these parameters are provided -> it also pins all children if they are vertices
+newClusters = ClusteringAlgorithm(target, vectors) -> creates new clusterEntrys and locks them in exclusive mode and simpleinserts vectors in them without(!!) updating their(children) meta data location -> moreover it ignores migrating vectors -> it also pins all children if they are vertices
 // todo optimization: if we can gurantee that no migration will happen for newly created clusters, then we can lock them in shared mode instead and allow updates to them to go through as long as they do not cause a major update
 if (target == root):
     ExpandTree(newClusters)
@@ -379,6 +372,7 @@ foreach cluster in newClusters:
 ```
 newRoot = AlocateClusterForRootAndInit()
 lock(newRoot, S)
+pinVersion(newRootId, version=0)
 atomicStore(rootId, newRootId)
 InsertInto(newRoot, vectors, release=True) // should not fail
 return
@@ -435,6 +429,21 @@ Unlock(oldContainerEntry)
 UnlockIfNeeded(id)
 
 return succ
+```
+
+### BGCompaction
+* compacts a vertex
+* parameters:
+  + VectorID id
+* Returns:
+  + N/A
+```
+lock the vertex in exclusive mode
+check if there are any deleted vectors(reserved - numDeleted)
+if not: check if there are any migrating vectors (can we also add numDeleted for these ones?)
+check if vertex size becomes 0 if all vertices are deleted -> if so, delete any migrating ones and call prune
+else simply call compaction
+release
 ```
 
 ### Merge
