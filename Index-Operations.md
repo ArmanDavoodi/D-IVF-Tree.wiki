@@ -15,19 +15,30 @@
   + if initial size of ll is not 0, all clusters in ll should be in the level exactly below the clusters in the ul.
 ```
 foreach clusterId, version in ul:
-    c <- read&pin(clusterId, version) 
+    c <- read&pin(clusterId, version)
+    start = Read(visibleSize)
+    end = 0 
     if (version is outdated or is deleted): // todo check and if it fails to many times remove it
         if(cachedDist != null): return [c] -> to signall the caller to reread the whole layer
         remove(c)
         add(c) to need reread
         continue
-    foreach vector in c:(use visible size instead of reserved size for reads and read from the last vector)
-        if vector is not visible: continue
-        check if vectorId is already inserted into the list before the call to this function and if it has a cached dist and different location
-        return [c] to signal need to reread the layer and otherwise ignore and continue
-        if already seen this vectorId in the same cluster -> assert it is migrating and ignore
-        ll.push(dist(vector.data, q) or use cached dist if applicable, vector.id, vector.offset, c.id)
-        if ll.size > n: ll.popFarthest()
+    while start != end:
+        // todo: during reread we may see new version of another v ector that we read and was valid so we also need to handle that!
+        foreach vector in c[end->start]:(use visible size instead of reserved size for reads and read from the last vector)
+            if vector state is outdated && vector is not read in the cluster already: needReread = True, needReread.insert(vector - for assertion purposes), continue;
+            elif vector is not visible: continue // if outdated and read in the clsuter this condition will cause us to continue
+            check if vectorId is already inserted into the list before the call to this function and if it has a cached dist and different location
+            return [c] to signal need to reread the layer and otherwise ignore and continue
+            if already seen this vectorId in the same cluster -> assert it is migrating and ignore
+            ll.push(dist(vector.data, q) or use cached dist if applicable, vector.id, vector.offset, c.id)
+            if ll.size > n: ll.popFarthest()
+         if needReread:
+             end = start
+             start = Read(visibleSize)
+         else:
+             start = end
+    
     unpin(c)
 ```
 
@@ -176,6 +187,8 @@ while (true):
     foreach v in vectors:
         Buffer.UpdateVectorLocation(v.id, oldSize, clusterEntry.version, clusterEntry.id, UnpinOld=True, PinNew=True)
         oldSize++
+    clusterEntry.cluster.state[markedOffset].AtomicStore(OutDated)
+    UnpinVersion(markedId, clusterEntry.cluster.version[markedOffset])
     if releaseCluster: Unlock(clusterEntry)
     return Succ
 ```
@@ -304,7 +317,7 @@ else:
 * Returns:
   + N/A
 ```
-newCluster = AllocateMemory&Init() // increments the version!
+newCluster = AllocateMemory&Init() // do not increment the version!
 foreach v in container:
     if v.isValid:
         newCluster.simpleInsert(v)
@@ -312,16 +325,9 @@ assert(newCluster.size > 0)
 foreach v in vectors:
     newCluster.simpleInsert(v)
     pinVersion(v.id, v.version)
-if (container != root):
-    while(true):
-        containerLoc = Buffer.GetLoc(container.id)
-        while (true):
-            parent = Buffer.Read(containerLoc.containerId, Shared)
-            if (containerLoc == Buffer.GetLoc(container.id)): break
-            Unlock(parent)
-        
-        if (InsertInto(containerId[as well as newversion], parent, oldContainer id and offset(as markedId and markedOffset), release=True): break
-container.UpdateClusterPtr(container, newCluster)
+
+container.UpdateClusterPtr(container, newCluster) // we need to keep the version pin but reset the readerpin and also change the reader pin for the old cluster so that it is deleted when the last reader is done with it.
+// the last reader which deleted the old cluster should also unpin all migrating vectors
 foreach v in newCluster:
     Buffer.UpdateVectorLocation(v.id, v.offset(the only affected thing), new version, container.id, PinNew=True, UnpinOld=True)
 ```
