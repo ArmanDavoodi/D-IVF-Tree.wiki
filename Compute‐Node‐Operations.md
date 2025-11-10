@@ -46,5 +46,5 @@ UnpinAllClusters of the layer as they were prefetched. -> we should no longer pi
   + SortedList<{VectorID, Version, Dist}>[in/out]: layers
   + Vertex*[in]: pinned_root_version
 ```
-
+same as single node?
 ```
