@@ -30,3 +30,7 @@ while (num_seen < upper_layer.size):
    // todo: should we help others by becoming a bg_searcher until all our tasks are handled?
 // same as single node: wait for all tasks to be done
 ```
+
+### SearchRoot
+* Will be same as single node because we need to have read and pin the root to begin the search so it is already cached!
+
